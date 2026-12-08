@@ -47,6 +47,7 @@
 #include "hw/core/boards.h"
 #include "hw/core/hw-error.h"
 #include "trace.h"
+#include "hw/misc/simbricks_helper.h"
 
 #ifdef CONFIG_LINUX
 
@@ -91,6 +92,19 @@ bool cpu_thread_is_idle(CPUState *cpu)
     }
     if (cpu_is_stopped(cpu)) {
         return true;
+    }
+    /*
+     * SimBricks sync mode: a vCPU parked until a device replies is idle even
+     * with interrupts pending, so that icount advances virtual time to the
+     * reply. Once resumed it must run (see cpu_handle_halt()).
+     */
+    switch (simbricks_cpu_state(cpu)) {
+    case SIMBRICKS_CPU_PARKED:
+        return true;
+    case SIMBRICKS_CPU_RESUMED:
+        return false;
+    case SIMBRICKS_CPU_RUNNING:
+        break;
     }
     if (!cpu->halted || cpu_has_work(cpu)) {
         return false;
@@ -205,6 +219,9 @@ bool cpus_are_resettable(void)
 
 void cpu_exec_reset_hold(CPUState *cpu)
 {
+    /* SimBricks: a reset ends a park; a late device reply must not wake it */
+    simbricks_cpu_unpark(cpu);
+
     if (cpus_accel->cpu_reset_hold) {
         cpus_accel->cpu_reset_hold(cpu);
     }

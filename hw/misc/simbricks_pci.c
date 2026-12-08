@@ -188,9 +188,10 @@ static void panic(const char *msg, ...)
  *
  *   (* = reply outstanding; parking rewinds pos to 0)
  *
- * The device sees each read once. The next instruction has a different id, so
- * its first read empties the list: a polling loop gets a fresh value from the
- * device on every iteration.
+ * The device sees each read once. A parked vCPU takes no interrupts, so each
+ * attempt directly follows the previous one (simbricks_helper.h). The next
+ * instruction has a different id, so its first read empties the list: a
+ * polling loop gets a fresh value from the device on every iteration.
  *
  * A retry may skip reads whose result the instruction has already written to
  * CPU state. QEMU's gathers (vpgather*) store each element and clear its mask
@@ -668,10 +669,11 @@ static void simbricks_send_write(SimbricksPciState *simbricks, int64_t ts,
  * instruction" above); writes are posted.
  */
 
-/* Park @cpu until its read completes. Does not return: the instruction then
- * runs again from its start, so every SimBricks device gives it the stored
+/* Park @cpu until its read completes and unwind it to the start of the
+ * instruction (TCG host return address @ra). Does not return: the instruction
+ * then runs again from its start, so every SimBricks device gives it the stored
  * reads from the start. */
-static G_NORETURN void simbricks_park(CPUState *cpu)
+static G_NORETURN void simbricks_park(CPUState *cpu, uintptr_t ra)
 {
     SimbricksPciState *s;
 
@@ -680,25 +682,23 @@ static G_NORETURN void simbricks_park(CPUState *cpu)
             insn_reads_rewind(&s->reqs[cpu->cpu_index].insn);
         }
     }
-    simbricks_suspend_cpu(cpu);
+    simbricks_suspend_cpu(cpu, ra);
 }
 
+/* A guest load by current_cpu, at TCG host return address @ra */
 static void simbricks_sync_read(SimbricksPciState *simbricks, uint8_t bar,
-                                hwaddr addr, unsigned size, uint8_t *buf)
+                                hwaddr addr, unsigned size, uint8_t *buf,
+                                uintptr_t ra)
 {
-    CPUState *cpu = current_cpu;
-    SimbricksPciRequest *req = simbricks_cpu_req(simbricks, cpu);
+    SimbricksPciRequest *req = simbricks_cpu_req(simbricks, current_cpu);
     const SimbricksPciInsnRead *rd;
 
     assert(size > 0 && size <= SIMBRICKS_MAX_ACCESS);
-
-    /* this CPU's read is still in flight: keep waiting */
-    if (req->processing) {
-        simbricks_park(cpu);
-    }
+    /* a vCPU waiting for a read stays parked, so it makes no other access */
+    assert(!req->processing);
 
     /* a new instruction starts with an empty list */
-    insn_reads_start(&req->insn, simbricks_insn_id(cpu));
+    insn_reads_start(&req->insn, simbricks_insn_id(req->cpu));
 
     /* issued and answered on an earlier attempt: replay the reply */
     rd = insn_reads_replay(&req->insn, bar, addr, size);
@@ -712,23 +712,17 @@ static void simbricks_sync_read(SimbricksPciState *simbricks, uint8_t bar,
     simbricks_send_read(simbricks, qemu_clock_get_ns(SIMBRICKS_CLOCK),
                         req - simbricks->reqs, bar, addr, size);
     req->processing = true;
-    simbricks_park(cpu);
+    simbricks_park(req->cpu, ra);
 }
 
+/* A guest store by current_cpu */
 static void simbricks_sync_write(SimbricksPciState *simbricks, uint8_t bar,
                                  hwaddr addr, unsigned size,
                                  const uint8_t *buf)
 {
-    CPUState *cpu = current_cpu;
-    SimbricksPciRequest *req = simbricks_cpu_req(simbricks, cpu);
+    SimbricksPciRequest *req = simbricks_cpu_req(simbricks, current_cpu);
 
     assert(size > 0 && size <= SIMBRICKS_MAX_ACCESS);
-
-    if (req->processing) {
-        /* this CPU's read is still in flight (e.g. an interrupt woke the
-         * vCPU): nothing may follow it before it completes */
-        simbricks_park(cpu);
-    }
 
     simbricks_send_write(simbricks, qemu_clock_get_ns(SIMBRICKS_CLOCK),
                          req - simbricks->reqs, bar, addr, size, buf);
@@ -774,8 +768,22 @@ static void simbricks_mmio_rw_unsync(SimbricksPciState *simbricks,
     *val = req->value;
 }
 
-/* MemoryRegion callbacks: unsynchronized mode, and in sync mode the accesses
- * not handed to us whole (not from cputlb, or instruction fetches). */
+/*
+ * MemoryRegion callbacks: unsynchronized mode only. In sync mode a guest load
+ * or store reaches a BAR through simbricks_mmio_load/store() below. What comes
+ * this way instead (DMA from another device, the monitor, gdbstub, instruction
+ * fetch, port I/O, an access made by another device's register handler) is not
+ * a guest load or store and cannot wait for the device simulator.
+ */
+static G_NORETURN void simbricks_sync_unsupported(SimbricksPciBarInfo *bar,
+                                                  hwaddr addr, bool is_write)
+{
+    panic("simbricks: %s of bar %u offset 0x%" HWADDR_PRIx " is not a guest "
+          "load or store (DMA, monitor, gdbstub, instruction fetch, port "
+          "I/O, ...); not supported in sync mode",
+          is_write ? "write" : "read", bar->index, addr);
+}
+
 static uint64_t simbricks_mmio_read(void *opaque, hwaddr addr, unsigned size)
 {
     SimbricksPciBarInfo *bar = opaque;
@@ -785,17 +793,11 @@ static uint64_t simbricks_mmio_read(void *opaque, hwaddr addr, unsigned size)
     if (bar->is_dummy) {
         return 0;
     }
-
     if (simbricks->sync) {
-        assert(size <= sizeof(ret));
-        /* FIXME: this probably only works for LE */
-        simbricks_sync_read(simbricks, bar->index, addr, size,
-                            (uint8_t *) &ret);
-    } else {
-        simbricks_mmio_rw_unsync(simbricks, bar->index, addr, size, &ret,
-                                 false);
+        simbricks_sync_unsupported(bar, addr, false);
     }
 
+    simbricks_mmio_rw_unsync(simbricks, bar->index, addr, size, &ret, false);
     return ret;
 }
 
@@ -807,16 +809,11 @@ static void simbricks_mmio_write(void *opaque, hwaddr addr, uint64_t val,
 
     if (bar->is_dummy)
         return;
-
     if (simbricks->sync) {
-        assert(size <= sizeof(val));
-        /* FIXME: this probably only works for LE */
-        simbricks_sync_write(simbricks, bar->index, addr, size,
-                             (const uint8_t *) &val);
-    } else {
-        simbricks_mmio_rw_unsync(simbricks, bar->index, addr, size, &val,
-                                 true);
+        simbricks_sync_unsupported(bar, addr, true);
     }
+
+    simbricks_mmio_rw_unsync(simbricks, bar->index, addr, size, &val, true);
 }
 
 static const MemoryRegionOps simbricks_mmio_ops = {
@@ -856,11 +853,16 @@ bool simbricks_mmio_load(MemoryRegion *mr, hwaddr off, unsigned size,
         return false;
     }
     assert(size >= 1 && size <= 16);
+    if (!ra) {
+        /* a target helper loading without a return address can't be unwound */
+        panic("simbricks: load from bar %u offset 0x%" HWADDR_PRIx " without "
+              "a TCG return address; not supported in sync mode",
+              bar->index, off);
+    }
 
     stq_be_p(b + 16 - size, ret_be);
-    simbricks_set_tcg_retaddr(ra);
-    simbricks_sync_read(bar->simbricks, bar->index, off, size, b + 24 - size);
-    simbricks_set_tcg_retaddr(0);
+    simbricks_sync_read(bar->simbricks, bar->index, off, size, b + 24 - size,
+                        ra);
 
     /* its last 16 bytes */
     *ret = int128_make128(ldq_be_p(b + 16), ldq_be_p(b + 8));
@@ -868,7 +870,7 @@ bool simbricks_mmio_load(MemoryRegion *mr, hwaddr off, unsigned size,
 }
 
 bool simbricks_mmio_store(MemoryRegion *mr, hwaddr off, unsigned size,
-                          Int128 val_le, uint64_t *rest, uintptr_t ra)
+                          Int128 val_le, uint64_t *rest)
 {
     SimbricksPciBarInfo *bar = simbricks_sync_bar(mr);
     /* val_le's 16 bytes in address order, then 8 zero bytes */
@@ -881,9 +883,7 @@ bool simbricks_mmio_store(MemoryRegion *mr, hwaddr off, unsigned size,
 
     stq_le_p(b, int128_getlo(val_le));
     stq_le_p(b + 8, int128_gethi(val_le));
-    simbricks_set_tcg_retaddr(ra);
     simbricks_sync_write(bar->simbricks, bar->index, off, size, b);
-    simbricks_set_tcg_retaddr(0);
 
     /* the 8 bytes after the stored ones */
     *rest = ldq_le_p(b + size);
@@ -1020,7 +1020,7 @@ static int simbricks_connect(SimbricksPciState *simbricks, Error **errp)
         qemu_cond_init(&simbricks->reqs[cpu->cpu_index].cond);
     }
     if (simbricks->sync) {
-        simbricks_insn_counter_init(simbricks->reqs_len);
+        simbricks_cpus_init(simbricks->reqs_len);
     }
 
     if (simbricks->sync) {

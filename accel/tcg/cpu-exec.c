@@ -46,6 +46,7 @@
 #include "tb-context.h"
 #include "tb-internal.h"
 #include "internal-common.h"
+#include "hw/misc/simbricks_helper.h"
 
 /* -icount align implementation. */
 
@@ -650,11 +651,38 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
     qemu_spin_unlock(&tb_next->jmp_lock);
 }
 
+static inline bool icount_exit_request(CPUState *cpu);
+
 static inline bool cpu_handle_halt(CPUState *cpu)
 {
 #ifndef CONFIG_USER_ONLY
     if (cpu->halted) {
         const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
+
+        /*
+         * SimBricks sync mode (see simbricks_helper.h): a vCPU parked until a
+         * device replies stays halted; interrupts don't wake it. Once resumed,
+         * it re-executes the instruction before any interrupt, as QEMU does
+         * after a watchpoint hit; interrupts that came meanwhile are taken
+         * right after. That TB skips the icount budget check, so it waits
+         * for a run with budget.
+         */
+        switch (simbricks_cpu_state(cpu)) {
+        case SIMBRICKS_CPU_PARKED:
+            return true;
+        case SIMBRICKS_CPU_RESUMED:
+            if (icount_exit_request(cpu)) {
+                return true;
+            }
+            simbricks_cpu_unpark(cpu);
+            /* Force execution of one insn next time. */
+            cpu->cflags_next_tb = 1 | CF_NOIRQ | curr_cflags(cpu);
+            cpu->halted = 0;
+            return false;
+        case SIMBRICKS_CPU_RUNNING:
+            break;
+        }
+
         bool leave_halt = tcg_ops->cpu_exec_halt(cpu);
 
         if (!leave_halt) {
