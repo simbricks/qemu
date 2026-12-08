@@ -41,6 +41,8 @@
 #include "system/cpus.h"
 #include "hw/core/cpu.h"
 #include "exec/cpu-common.h"
+#include "exec/icount.h"
+#include "qemu/bswap.h"
 
 #include "hw/misc/simbricks_helper.h"
 
@@ -65,6 +67,28 @@ typedef struct SimbricksPciBarInfo {
     bool is_dummy;
 } SimbricksPciBarInfo;
 
+/* Most device reads one guest instruction may need in sync mode; see
+ * "Replaying the reads of an instruction" below. */
+#define SIMBRICKS_INSN_READS 4
+#define SIMBRICKS_MAX_ACCESS 16
+
+/* A device read of the current instruction, with its reply (sync mode). */
+typedef struct SimbricksPciInsnRead {
+    uint64_t addr;
+    uint8_t bar;
+    uint8_t size;
+    uint8_t data[SIMBRICKS_MAX_ACCESS];
+} SimbricksPciInsnRead;
+
+/* The device reads of a vCPU's current instruction (sync mode); see
+ * "Replaying the reads of an instruction" below. */
+typedef struct SimbricksPciInsnReads {
+    uint64_t id;            /* the instruction they belong to (if n > 0) */
+    unsigned n;             /* reads the instruction issued so far: e[0..n) */
+    unsigned pos;           /* how many of them the current attempt got */
+    SimbricksPciInsnRead e[SIMBRICKS_INSN_READS];
+} SimbricksPciInsnReads;
+
 typedef struct SimbricksPciRequest {
     CPUState *cpu;          /* CPU associated with this request */
     QemuCond cond;
@@ -72,8 +96,8 @@ typedef struct SimbricksPciRequest {
     uint8_t bar;
     uint64_t value;         /* value read/to be written */
     unsigned size;
-    bool processing;
-    bool requested;
+    bool processing;        /* a read of this CPU is in flight */
+    SimbricksPciInsnReads insn;     /* sync mode */
 } SimbricksPciRequest;
 
 typedef struct SimbricksPciState {
@@ -122,7 +146,7 @@ typedef struct SimbricksPciClass {
 static SimbricksPciState *simbricks_all = NULL;
 void simbricks_cleanup(void);
 
-static void panic(const char *msg, ...) __attribute__((noreturn));
+static void panic(const char *msg, ...) G_GNUC_PRINTF(1, 2) __attribute__((noreturn));
 
 static void panic(const char *msg, ...)
 {
@@ -133,6 +157,131 @@ static void panic(const char *msg, ...)
     va_end(ap);
 
     abort();
+}
+
+/******************************************************************************/
+/* Sync mode: replaying the reads of an instruction */
+
+/*
+ * In sync mode the vCPU must not run ahead of the device, so a device read
+ * cannot simply block. It sends the read, parks the vCPU and unwinds it to the
+ * start of the guest instruction. Once the reply has arrived, the instruction
+ * runs again from its start (simbricks_sync_read, simbricks_comm_d2h_rcomp).
+ *
+ * One instruction may read the device several times, and every run of it (an
+ * "attempt") issues its reads again. So each vCPU keeps the reads of its
+ * current instruction, with their replies, in req->insn:
+ *
+ *   e[0..n)  the reads the instruction issued so far, in order
+ *   pos      how many of them the current attempt has been given
+ *   id       the instruction (simbricks_insn_id()); a new one empties the list
+ *
+ * Example: vmovdqu ymm0, [bar + 0x100] is two 16-byte loads.
+ *
+ *   attempt 1  0x100: not stored              -> add, send, park
+ *                                                e = [0x100*]
+ *   attempt 2  0x100: e[0], replay (pos 1)
+ *              0x110: not stored              -> add, send, park
+ *                                                e = [0x100, 0x110*]
+ *   attempt 3  0x100: e[0], replay (pos 1)
+ *              0x110: e[1], replay (pos 2)    -> the instruction retires
+ *
+ *   (* = reply outstanding; parking rewinds pos to 0)
+ *
+ * The device sees each read once. The next instruction has a different id, so
+ * its first read empties the list: a polling loop gets a fresh value from the
+ * device on every iteration.
+ *
+ * A retry may skip reads whose result the instruction has already written to
+ * CPU state. QEMU's gathers (vpgather*) store each element and clear its mask
+ * bit as they go, as x86 does, so a restarted gather loads only the remaining
+ * elements. Entries an attempt skipped are dropped:
+ *
+ *   attempt 2  elem 0, 0x400: e[0], replay (pos 1)
+ *              elem 1, 0x404: not stored      -> add, send, park
+ *                                                e = [0x400, 0x404*]
+ *   attempt 3  elem 0: skipped (mask bit clear)
+ *              elem 1, 0x404: e[1]; drop e[0], replay (pos 1)
+ *                                                e = [0x404]
+ *              elem 2, 0x408: not stored      -> add, send, park
+ *                                                e = [0x404, 0x408*]
+ *
+ * Why SIMBRICKS_INSN_READS = 4: loads reach the device whole (see
+ * simbricks_mmio_load), so a load is one entry, two if it crosses a page. A
+ * ymm load needs 2 (3 if it crosses a page), cmps 2 (4 if both operands
+ * cross), a gather holds at most two elements at a time (4 if both cross).
+ * QEMU's masked loads (vpmaskmov) load the whole operand. Instructions that
+ * read more (frstor, fxrstor, xrstor from a BAR) stop QEMU with an error.
+ */
+
+/* A new instruction starts with an empty list. */
+static void insn_reads_start(SimbricksPciInsnReads *r, uint64_t id)
+{
+    if (id != r->id) {
+        r->id = id;
+        r->n = 0;
+        r->pos = 0;
+    }
+}
+
+/* The stored read, if an earlier attempt issued it, else NULL. Entries before
+ * it were skipped by this attempt and are dropped. */
+static const SimbricksPciInsnRead *insn_reads_replay(SimbricksPciInsnReads *r,
+                                                     uint8_t bar, hwaddr addr,
+                                                     unsigned size)
+{
+    unsigned i;
+
+    for (i = r->pos; i < r->n; i++) {
+        if (r->e[i].bar == bar && r->e[i].addr == addr &&
+            r->e[i].size == size) {
+            break;
+        }
+    }
+    if (i == r->n) {
+        return NULL;
+    }
+
+    if (i > r->pos) {
+        /* drop the skipped entries e[pos..i) */
+        memmove(&r->e[r->pos], &r->e[i], (r->n - i) * sizeof(r->e[0]));
+        r->n -= i - r->pos;
+    }
+    return &r->e[r->pos++];
+}
+
+/* Record a read no earlier attempt issued. The entries this attempt was not
+ * given belong to a path it did not take and are dropped. */
+static void insn_reads_add(SimbricksPciInsnReads *r, uint8_t bar, hwaddr addr,
+                           unsigned size)
+{
+    SimbricksPciInsnRead *e;
+
+    r->n = r->pos;
+    if (r->n == SIMBRICKS_INSN_READS) {
+        panic("simbricks: a guest instruction needs more than %d device reads "
+              "(bar %u, offset 0x%" HWADDR_PRIx ", size %u); "
+              "raise SIMBRICKS_INSN_READS", SIMBRICKS_INSN_READS, bar, addr,
+              size);
+    }
+
+    e = &r->e[r->n++];
+    e->addr = addr;
+    e->bar = bar;
+    e->size = size;
+}
+
+/* The read whose reply is outstanding: the last one added. */
+static SimbricksPciInsnRead *insn_reads_pending(SimbricksPciInsnReads *r)
+{
+    assert(r->n > 0);
+    return &r->e[r->n - 1];
+}
+
+/* A new attempt is given the stored reads from the start again. */
+static void insn_reads_rewind(SimbricksPciInsnReads *r)
+{
+    r->pos = 0;
 }
 
 static inline uint64_t ts_to_proto(SimbricksPciState *simbricks,
@@ -241,22 +390,25 @@ static void simbricks_comm_d2h_rcomp(SimbricksPciState *simbricks,
                                      uint64_t req_id,
                                      const void *data)
 {
-    SimbricksPciRequest *req = simbricks->reqs + req_id;
+    SimbricksPciRequest *req;
     CPUState *cpu;
 
-    assert(req_id <= simbricks->reqs_len);
+    if (req_id >= simbricks->reqs_len) {
+        panic("simbricks_comm_d2h_rcomp: invalid request id %" PRIu64,
+              req_id);
+    }
+    req = simbricks->reqs + req_id;
 
     if (!req->processing) {
         panic("simbricks_comm_d2h_rcomp: no request currently processing");
     }
 
-    /* copy read value from message */
-    req->value = 0;
-    memcpy(&req->value, data, req->size);
-
-    req->processing = false;
-
     if (simbricks->sync) {
+        SimbricksPciInsnRead *rd = insn_reads_pending(&req->insn);
+
+        memcpy(rd->data, data, rd->size);
+        req->processing = false;
+
         cpu = req->cpu;
 
 #ifdef DEBUG_PRINTS
@@ -266,6 +418,12 @@ static void simbricks_comm_d2h_rcomp(SimbricksPciState *simbricks,
 
         simbricks_resume_cpu(cpu);
     } else {
+        /* copy read value from message */
+        req->value = 0;
+        memcpy(&req->value, data, req->size);
+
+        req->processing = false;
+
         qemu_cond_broadcast(&req->cond);
     }
 }
@@ -439,130 +597,204 @@ static void *simbricks_poll_thread(void *opaque)
 /******************************************************************************/
 /* MMIO interface */
 
-/* submit a bar read or write to the worker thread and wait for it to
- * complete */
-static void simbricks_mmio_rw(SimbricksPciState *simbricks,
-                              uint8_t bar,
-                              hwaddr addr,
-                              unsigned size,
-                              uint64_t *val,
-                              bool is_write)
+static SimbricksPciRequest *simbricks_cpu_req(SimbricksPciState *simbricks,
+                                              CPUState *cpu)
 {
-    CPUState *cpu = current_cpu;
     SimbricksPciRequest *req;
-    volatile union SimbricksProtoPcieH2D *msg;
-    volatile struct SimbricksProtoPcieH2DRead *read;
-    volatile struct SimbricksProtoPcieH2DWrite *write;
-    int64_t cur_ts;
 
     assert(simbricks->reqs_len > cpu->cpu_index);
     req = simbricks->reqs + cpu->cpu_index;
     assert(req->cpu == cpu);
+    return req;
+}
 
-    cur_ts = qemu_clock_get_ns(SIMBRICKS_CLOCK);
+static void simbricks_send_read(SimbricksPciState *simbricks, int64_t ts,
+                                uint64_t req_id, uint8_t bar, hwaddr addr,
+                                unsigned size)
+{
+    volatile union SimbricksProtoPcieH2D *msg;
+    volatile struct SimbricksProtoPcieH2DRead *read;
 
-    if (req->requested) {
-        /* a request from this CPU has been started */
-        /* note that address might not match if an interrupt occurs, which in
-         * turn triggers another read. */
+    /* allocate host-to-device queue entry */
+    msg = simbricks_comm_h2d_alloc(simbricks, ts);
 
-        if (req->processing) {
-            /* request in progress, we have to wait */
-            simbricks_suspend_cpu(cpu);
+    read = &msg->read;
+    read->req_id = req_id;
+    read->offset = addr;
+    read->len = size;
+    read->bar = bar;
 
-        } else if (req->addr == addr && req->bar == bar && req->size == size) {
-            /* request finished */
+    SimbricksPcieIfH2DOutSend(&simbricks->pcieif, msg,
+        SIMBRICKS_PROTO_PCIE_H2D_MSG_READ);
+
 #ifdef DEBUG_PRINTS
-            warn_report("simbricks_mmio_rw: done (%lu) a=%lx s=%x val=%lx",
-                        cur_ts, addr, size, req->value);
+    warn_report("simbricks: read (%lu) bar=%u addr=%lx size=%x", ts, bar,
+                addr, size);
 #endif
-            *val = req->value;
-            req->requested = false;
-            return;
-        } else {
-            /* request is done processing, but for a different address */
-            req->requested = false;
+}
+
+/* writes are posted: we don't wait for the completion */
+static void simbricks_send_write(SimbricksPciState *simbricks, int64_t ts,
+                                 uint64_t req_id, uint8_t bar, hwaddr addr,
+                                 unsigned size, const void *data)
+{
+    volatile union SimbricksProtoPcieH2D *msg;
+    volatile struct SimbricksProtoPcieH2DWrite *write;
+
+    /* allocate host-to-device queue entry */
+    msg = simbricks_comm_h2d_alloc(simbricks, ts);
+
+    write = &msg->write;
+    write->req_id = req_id;
+    write->offset = addr;
+    write->len = size;
+    write->bar = bar;
+
+    assert(size <=
+        SimbricksPcieIfH2DOutMsgLen(&simbricks->pcieif) - sizeof (*write));
+    memcpy((void *) write->data, data, size);
+
+    SimbricksPcieIfH2DOutSend(&simbricks->pcieif, msg,
+        SIMBRICKS_PROTO_PCIE_H2D_MSG_WRITE);
+
+#ifdef DEBUG_PRINTS
+    warn_report("simbricks: write (%lu) bar=%u addr=%lx size=%x", ts, bar,
+                addr, size);
+#endif
+}
+
+/*
+ * Sync mode: reads park the vCPU and replay (see "Replaying the reads of an
+ * instruction" above); writes are posted.
+ */
+
+/* Park @cpu until its read completes. Does not return: the instruction then
+ * runs again from its start, so every SimBricks device gives it the stored
+ * reads from the start. */
+static G_NORETURN void simbricks_park(CPUState *cpu)
+{
+    SimbricksPciState *s;
+
+    for (s = simbricks_all; s != NULL; s = s->next_simbricks) {
+        if (s->sync && s->reqs_len > cpu->cpu_index) {
+            insn_reads_rewind(&s->reqs[cpu->cpu_index].insn);
         }
     }
+    simbricks_suspend_cpu(cpu);
+}
+
+static void simbricks_sync_read(SimbricksPciState *simbricks, uint8_t bar,
+                                hwaddr addr, unsigned size, uint8_t *buf)
+{
+    CPUState *cpu = current_cpu;
+    SimbricksPciRequest *req = simbricks_cpu_req(simbricks, cpu);
+    const SimbricksPciInsnRead *rd;
+
+    assert(size > 0 && size <= SIMBRICKS_MAX_ACCESS);
+
+    /* this CPU's read is still in flight: keep waiting */
+    if (req->processing) {
+        simbricks_park(cpu);
+    }
+
+    /* a new instruction starts with an empty list */
+    insn_reads_start(&req->insn, simbricks_insn_id(cpu));
+
+    /* issued and answered on an earlier attempt: replay the reply */
+    rd = insn_reads_replay(&req->insn, bar, addr, size);
+    if (rd) {
+        memcpy(buf, rd->data, size);
+        return;
+    }
+
+    /* a new read: record it, send it, park until the reply is there */
+    insn_reads_add(&req->insn, bar, addr, size);
+    simbricks_send_read(simbricks, qemu_clock_get_ns(SIMBRICKS_CLOCK),
+                        req - simbricks->reqs, bar, addr, size);
+    req->processing = true;
+    simbricks_park(cpu);
+}
+
+static void simbricks_sync_write(SimbricksPciState *simbricks, uint8_t bar,
+                                 hwaddr addr, unsigned size,
+                                 const uint8_t *buf)
+{
+    CPUState *cpu = current_cpu;
+    SimbricksPciRequest *req = simbricks_cpu_req(simbricks, cpu);
+
+    assert(size > 0 && size <= SIMBRICKS_MAX_ACCESS);
+
+    if (req->processing) {
+        /* this CPU's read is still in flight (e.g. an interrupt woke the
+         * vCPU): nothing may follow it before it completes */
+        simbricks_park(cpu);
+    }
+
+    simbricks_send_write(simbricks, qemu_clock_get_ns(SIMBRICKS_CLOCK),
+                         req - simbricks->reqs, bar, addr, size, buf);
+}
+
+/*
+ * Unsynchronized mode: submit a bar read or write to the device; for a read,
+ * wait (BQL dropped) until the worker thread delivers the completion.
+ */
+static void simbricks_mmio_rw_unsync(SimbricksPciState *simbricks,
+                                     uint8_t bar,
+                                     hwaddr addr,
+                                     unsigned size,
+                                     uint64_t *val,
+                                     bool is_write)
+{
+    CPUState *cpu = current_cpu;
+    SimbricksPciRequest *req = simbricks_cpu_req(simbricks, cpu);
+    int64_t cur_ts = qemu_clock_get_ns(SIMBRICKS_CLOCK);
 
     assert(!req->processing);
 
-
-    /* allocate host-to-device queue entry */
-    msg = simbricks_comm_h2d_alloc(simbricks, cur_ts);
-
-    /* prepare operation */
     if (is_write) {
-        write = &msg->write;
-
-        write->req_id = cpu->cpu_index;
-        write->offset = addr;
-        write->len = size;
-        write->bar = bar;
-
-        assert(size <=
-            SimbricksPcieIfH2DOutMsgLen(&simbricks->pcieif) - sizeof (*write));
         /* FIXME: this probably only works for LE */
-        memcpy((void *) write->data, val, size);
-
-        SimbricksPcieIfH2DOutSend(&simbricks->pcieif, msg,
-            SIMBRICKS_PROTO_PCIE_H2D_MSG_WRITE);
-
-#ifdef DEBUG_PRINTS
-        warn_report("simbricks_mmio_rw: finished write (%lu) addr=%lx size=%x "
-                    "val=%lx", cur_ts, addr, size, *val);
-#endif
-
-        /* we treat writes as posted and don't wait for completion */
+        simbricks_send_write(simbricks, cur_ts, cpu->cpu_index, bar, addr,
+                             size, val);
         return;
-    } else {
-        read = &msg->read;
-
-        read->req_id = req - simbricks->reqs;
-        read->offset = addr;
-        read->len = size;
-        read->bar = bar;
-
-        SimbricksPcieIfH2DOutSend(&simbricks->pcieif, msg,
-            SIMBRICKS_PROTO_PCIE_H2D_MSG_READ);
-
-        /* start processing request */
-        req->processing = true;
-        req->requested = true;
-        req->size = size;
-
-        req->addr = addr;
-        req->bar = bar;
-        req->size = size;
-
-#ifdef DEBUG_PRINTS
-        warn_report("simbricks_mmio_rw: starting wait for read (%lu) addr=%lx "
-                    "size=%x", cur_ts, addr, size);
-#endif
-
-        if (simbricks->sync) {
-            simbricks_suspend_cpu(cpu);
-        } else {
-            while (req->processing) {
-                qemu_cond_wait_bql(&req->cond);
-            }
-
-            *val = req->value;
-            req->requested = false;
-        }
     }
+
+    simbricks_send_read(simbricks, cur_ts, req - simbricks->reqs, bar, addr,
+                        size);
+
+    /* start processing request */
+    req->processing = true;
+    req->addr = addr;
+    req->bar = bar;
+    req->size = size;
+
+    while (req->processing) {
+        qemu_cond_wait_bql(&req->cond);
+    }
+
+    *val = req->value;
 }
 
+/* MemoryRegion callbacks: unsynchronized mode, and in sync mode the accesses
+ * not handed to us whole (not from cputlb, or instruction fetches). */
 static uint64_t simbricks_mmio_read(void *opaque, hwaddr addr, unsigned size)
 {
     SimbricksPciBarInfo *bar = opaque;
     SimbricksPciState *simbricks = bar->simbricks;
     uint64_t ret = 0;
 
-    if (bar->is_dummy)
+    if (bar->is_dummy) {
         return 0;
+    }
 
-    simbricks_mmio_rw(simbricks, bar->index, addr, size, &ret, false);
+    if (simbricks->sync) {
+        assert(size <= sizeof(ret));
+        /* FIXME: this probably only works for LE */
+        simbricks_sync_read(simbricks, bar->index, addr, size,
+                            (uint8_t *) &ret);
+    } else {
+        simbricks_mmio_rw_unsync(simbricks, bar->index, addr, size, &ret,
+                                 false);
+    }
 
     return ret;
 }
@@ -576,7 +808,15 @@ static void simbricks_mmio_write(void *opaque, hwaddr addr, uint64_t val,
     if (bar->is_dummy)
         return;
 
-    simbricks_mmio_rw(simbricks, bar->index, addr, size, &val, true);
+    if (simbricks->sync) {
+        assert(size <= sizeof(val));
+        /* FIXME: this probably only works for LE */
+        simbricks_sync_write(simbricks, bar->index, addr, size,
+                             (const uint8_t *) &val);
+    } else {
+        simbricks_mmio_rw_unsync(simbricks, bar->index, addr, size, &val,
+                                 true);
+    }
 }
 
 static const MemoryRegionOps simbricks_mmio_ops = {
@@ -588,6 +828,67 @@ static const MemoryRegionOps simbricks_mmio_ops = {
     .valid.unaligned = true,
     .impl.unaligned = true,
 };
+
+/******************************************************************************/
+/* Whole accesses from cputlb (sync mode, see simbricks_helper.h) */
+
+/* The BAR @mr is, if cputlb should hand it whole accesses: a SimBricks BAR that
+ * is not a dummy, of a device in sync mode. Else NULL. */
+static SimbricksPciBarInfo *simbricks_sync_bar(MemoryRegion *mr)
+{
+    SimbricksPciBarInfo *bar;
+
+    if (mr->ops != &simbricks_mmio_ops) {
+        return NULL;
+    }
+    bar = mr->opaque;
+    return bar->simbricks->sync && !bar->is_dummy ? bar : NULL;
+}
+
+bool simbricks_mmio_load(MemoryRegion *mr, hwaddr off, unsigned size,
+                         uint64_t ret_be, Int128 *ret, uintptr_t ra)
+{
+    SimbricksPciBarInfo *bar = simbricks_sync_bar(mr);
+    /* big-endian number: ret_be's 8 bytes, then the loaded bytes at the end */
+    uint8_t b[8 + 16] = { 0 };
+
+    if (!bar) {
+        return false;
+    }
+    assert(size >= 1 && size <= 16);
+
+    stq_be_p(b + 16 - size, ret_be);
+    simbricks_set_tcg_retaddr(ra);
+    simbricks_sync_read(bar->simbricks, bar->index, off, size, b + 24 - size);
+    simbricks_set_tcg_retaddr(0);
+
+    /* its last 16 bytes */
+    *ret = int128_make128(ldq_be_p(b + 16), ldq_be_p(b + 8));
+    return true;
+}
+
+bool simbricks_mmio_store(MemoryRegion *mr, hwaddr off, unsigned size,
+                          Int128 val_le, uint64_t *rest, uintptr_t ra)
+{
+    SimbricksPciBarInfo *bar = simbricks_sync_bar(mr);
+    /* val_le's 16 bytes in address order, then 8 zero bytes */
+    uint8_t b[16 + 8] = { 0 };
+
+    if (!bar) {
+        return false;
+    }
+    assert(size >= 1 && size <= 16);
+
+    stq_le_p(b, int128_getlo(val_le));
+    stq_le_p(b + 8, int128_gethi(val_le));
+    simbricks_set_tcg_retaddr(ra);
+    simbricks_sync_write(bar->simbricks, bar->index, off, size, b);
+    simbricks_set_tcg_retaddr(0);
+
+    /* the 8 bytes after the stored ones */
+    *rest = ldq_le_p(b + size);
+    return true;
+}
 
 
 static void simbricks_config_write(PCIDevice *dev,
@@ -718,6 +1019,9 @@ static int simbricks_connect(SimbricksPciState *simbricks, Error **errp)
         simbricks->reqs[cpu->cpu_index].cpu = cpu;
         qemu_cond_init(&simbricks->reqs[cpu->cpu_index].cond);
     }
+    if (simbricks->sync) {
+        simbricks_insn_counter_init(simbricks->reqs_len);
+    }
 
     if (simbricks->sync) {
         simbricks->timer_dummy =
@@ -756,6 +1060,13 @@ static void pci_simbricks_realize(PCIDevice *pdev, Error **errp)
     uint8_t attr;
     const char *label;
     uint8_t *pci_conf = pdev->config;
+
+    /* Sync mode identifies guest instructions by icount's per-vCPU
+     * accounting (see simbricks_sync_read), and needs a deterministic clock. */
+    if (simbricks->sync && !icount_enabled()) {
+        error_setg(errp, "simbricks-pci: sync=on requires -icount");
+        return;
+    }
 
     if (!simbricks_connect(simbricks, errp)) {
       return;
