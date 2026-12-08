@@ -37,6 +37,7 @@
 #include "hw/core/cpu.h"
 #include "exec/icount.h"
 #include "system/cpu-timers-internal.h"
+#include "hw/misc/simbricks_helper.h"
 
 /*
  * ICOUNT: Instruction Counter
@@ -85,6 +86,8 @@ static void icount_update_locked(CPUState *cpu)
 {
     int64_t executed = icount_get_executed(cpu);
     cpu->icount_budget -= executed;
+    /* SimBricks: per-vCPU retired-instruction count (instruction identity) */
+    simbricks_account_insns(cpu, executed);
 
     qatomic_set(&timers_state.qemu_icount,
                 timers_state.qemu_icount + executed);

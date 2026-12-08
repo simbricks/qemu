@@ -1950,10 +1950,8 @@ static uint64_t int_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
         this_size = 1 << this_mop;
         this_mop |= MO_BE;
 
-        simbricks_set_tcg_retaddr(ra);
         r = memory_region_dispatch_read(mr, mr_offset, &val,
                                         this_mop, full->attrs);
-        simbricks_set_tcg_retaddr(0);
         if (unlikely(r != MEMTX_OK)) {
             io_failed(cpu, full, addr, this_size, type, mmu_idx, r, ra);
         }
@@ -1977,6 +1975,7 @@ static uint64_t do_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
     MemoryRegionSection *section;
     MemoryRegion *mr;
     hwaddr mr_offset;
+    Int128 whole;
 
     tcg_debug_assert(size > 0 && size <= 8);
 
@@ -1984,6 +1983,13 @@ static uint64_t do_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
     mr = section->mr;
 
     BQL_LOCK_GUARD();
+
+    /* SimBricks BAR in sync mode: the device gets the data load whole */
+    if (type != MMU_INST_FETCH &&
+        simbricks_mmio_load(mr, mr_offset, size, ret_be, &whole, ra)) {
+        return int128_getlo(whole);
+    }
+
     return int_ld_mmio_beN(cpu, full, ret_be, addr, size, mmu_idx,
                            type, ra, mr, mr_offset);
 }
@@ -1996,6 +2002,7 @@ static Int128 do_ld16_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
     MemoryRegion *mr;
     hwaddr mr_offset;
     uint64_t a, b;
+    Int128 whole;
 
     tcg_debug_assert(size > 8 && size <= 16);
 
@@ -2003,6 +2010,12 @@ static Int128 do_ld16_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
     mr = section->mr;
 
     BQL_LOCK_GUARD();
+
+    /* SimBricks BAR in sync mode: the device gets the load whole */
+    if (simbricks_mmio_load(mr, mr_offset, size, ret_be, &whole, ra)) {
+        return whole;
+    }
+
     a = int_ld_mmio_beN(cpu, full, ret_be, addr, size - 8, mmu_idx,
                         MMU_DATA_LOAD, ra, mr, mr_offset);
     b = int_ld_mmio_beN(cpu, full, ret_be, addr + size - 8, 8, mmu_idx,
@@ -2465,11 +2478,8 @@ static uint64_t int_st_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
         this_size = 1 << this_mop;
         this_mop |= MO_LE;
 
-        simbricks_set_tcg_retaddr(ra);
         r = memory_region_dispatch_write(mr, mr_offset, val_le,
                                          this_mop, full->attrs);
-        simbricks_set_tcg_retaddr(0);
-
         if (unlikely(r != MEMTX_OK)) {
             io_failed(cpu, full, addr, this_size, MMU_DATA_STORE,
                       mmu_idx, r, ra);
@@ -2494,6 +2504,7 @@ static uint64_t do_st_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
     MemoryRegionSection *section;
     hwaddr mr_offset;
     MemoryRegion *mr;
+    uint64_t rest;
 
     tcg_debug_assert(size > 0 && size <= 8);
 
@@ -2501,6 +2512,13 @@ static uint64_t do_st_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
     mr = section->mr;
 
     BQL_LOCK_GUARD();
+
+    /* SimBricks BAR in sync mode: the device gets the store whole */
+    if (simbricks_mmio_store(mr, mr_offset, size, int128_make64(val_le),
+                             &rest)) {
+        return rest;
+    }
+
     return int_st_mmio_leN(cpu, full, val_le, addr, size, mmu_idx,
                            ra, mr, mr_offset);
 }
@@ -2512,6 +2530,7 @@ static uint64_t do_st16_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
     MemoryRegionSection *section;
     MemoryRegion *mr;
     hwaddr mr_offset;
+    uint64_t rest;
 
     tcg_debug_assert(size > 8 && size <= 16);
 
@@ -2519,6 +2538,12 @@ static uint64_t do_st16_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
     mr = section->mr;
 
     BQL_LOCK_GUARD();
+
+    /* SimBricks BAR in sync mode: the device gets the store whole */
+    if (simbricks_mmio_store(mr, mr_offset, size, val_le, &rest)) {
+        return rest;
+    }
+
     int_st_mmio_leN(cpu, full, int128_getlo(val_le), addr, 8,
                     mmu_idx, ra, mr, mr_offset);
     return int_st_mmio_leN(cpu, full, int128_gethi(val_le), addr + 8,
